@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Mapa de Viviendas</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx/dist/xlsx.full.min.js"></script>
+
+<style>
+body { font-family: Arial; }
+#map { height: 600px; }
+.panel { background:#fff; padding:10px; border:1px solid #ccc; margin-bottom:6px; }
+.ok { color:green; font-weight:bold; }
+.error { color:red; font-weight:bold; }
+.stat { margin-right:12px; }
+</style>
+</head>
+
+<body>
+
+<h2>Mapa de Viviendas</h2>
+
+<div class="panel">
+<input type="file" id="excelFile">
+<button onclick="exportarKML()">Exportar KML</button>
+<div id="msg"></div>
+
+<hr>
+
+<b>Filtro por Resultado</b><br>
+<label><input type="checkbox" checked value="Completas"> Completas</label>
+<label><input type="checkbox" checked value="Incompletas"> Incompletas</label>
+<label><input type="checkbox" checked value="Desocupada"> Desocupada</label>
+<label><input type="checkbox" checked value="Ausente"> Ausente</label>
+<label><input type="checkbox" checked value="Rechazada"> Rechazada</label>
+<label><input type="checkbox" checked value="No encontrada"> No encontrada</label>
+<label><input type="checkbox" checked value="Otras"> Otras</label>
+
+<hr>
+<b>Estadísticas</b><br>
+<span id="stats"></span>
+</div>
+
+<div id="map"></div>
+
+<script>
+// ================= MAPA =================
+const map = L.map('map').setView([19.4, -71.7], 9);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+// ================= CONFIG =================
+const estadoPorCodigo = {
+  1:"Completas",
+  2:"Incompletas",
+  3:"Desocupada",
+  4:"Ausente",
+  5:"Rechazada",
+  6:"No encontrada",
+  97:"Otras"
+};
+
+const coloresHTML = {
+  "Completas":"green",
+  "Incompletas":"blue",
+  "Desocupada":"brown",
+  "Ausente":"yellow",
+  "Rechazada":"red",
+  "No encontrada":"gray",
+  "Otras":"purple"
+};
+
+// Colores KML (AABBGGRR)
+const coloresKML = {
+  "Completas":"ff00ff00",
+  "Incompletas":"ffff0000",
+  "Desocupada":"ff336699",
+  "Ausente":"ff00ffff",
+  "Rechazada":"ff0000ff",
+  "No encontrada":"ff808080",
+  "Otras":"ff800080"
+};
+
+let dataGlobal = [];
+let markers = [];
+
+// ================= UTILIDADES =================
+function limpiarMapa(){
+  markers.forEach(m => map.removeLayer(m.marker));
+  markers = [];
+}
+
+function normalizarNumero(v){
+  if (v === null || v === undefined || v === "") return null;
+  const n = parseFloat(v.toString().replace(",", ".").trim());
+  return isNaN(n) ? null : n;
+}
+
+function detectarColumnas(row){
+  const keys = Object.keys(row);
+  return {
+    lat: keys.find(k => k.toLowerCase().includes("lat")),
+    lon: keys.find(k => k.toLowerCase().includes("lon")),
+    res: keys.find(k => k.toLowerCase().includes("result"))
+  };
+}
+
+// ================= FILTROS =================
+function aplicarFiltros(){
+  limpiarMapa();
+
+  const activos = Array.from(document.querySelectorAll("input[type=checkbox]:checked"))
+    .map(e => e.value);
+
+  const visibles = dataGlobal.filter(d => activos.includes(d.estado));
+
+  const stats = {};
+  visibles.forEach(v => stats[v.estado] = (stats[v.estado] || 0) + 1);
+
+  visibles.forEach(d => {
+    const marker = L.circleMarker([d.lat, d.lon], {
+      radius: 6,
+      color: coloresHTML[d.estado],
+      fillOpacity: 0.85
+    }).addTo(map);
+
+    marker.bindPopup(`<b>${d.estado}</b><br>Lat: ${d.lat}<br>Lon: ${d.lon}`);
+    markers.push({marker, d});
+  });
+
+  if (markers.length) {
+    map.fitBounds(markers.map(m => m.marker.getLatLng()));
+  }
+
+  document.getElementById("stats").innerHTML =
+    Object.entries(stats).map(([k,v]) =>
+      `<span class="stat"><b>${k}:</b> ${v}</span>`
+    ).join("");
+}
+
+// ================= CARGA EXCEL =================
+document.getElementById("excelFile").addEventListener("change", e => {
+  limpiarMapa();
+  const msg = document.getElementById("msg");
+  msg.innerHTML = "";
+
+  const reader = new FileReader();
+  reader.onload = evt => {
+    const wb = XLSX.read(evt.target.result, {type:'binary'});
+    const sheet = wb.Sheets[wb.SheetNames[0]];
+    const rows = XLSX.utils.sheet_to_json(sheet, {defval:""});
+
+    const cols = detectarColumnas(rows[0]);
+    dataGlobal = [];
+
+    rows.forEach(r => {
+      let lat = normalizarNumero(r[cols.lat]);
+      let lon = normalizarNumero(r[cols.lon]);
+      const res = parseInt(r[cols.res]);
+
+      // ❌ DESCARTAR VACÍOS O 0/0
+      if (!lat || !lon) return;
+
+      // 🔁 corregir invertidas
+      if (Math.abs(lat) > 90 && Math.abs(lon) <= 90) {
+        [lat, lon] = [lon, lat];
+      }
+
+      // ❌ validar rango RD
+      if (Math.abs(lat) > 90 || Math.abs(lon) > 180 || isNaN(res)) return;
+
+      dataGlobal.push({
+        lat,
+        lon,
+        estado: estadoPorCodigo[res] || "Otras"
+      });
+    });
+
+    if (!dataGlobal.length) {
+      msg.innerHTML = "<span class='error'>❌ No se cargaron puntos válidos</span>";
+      return;
+    }
+
+    msg.innerHTML = `<span class='ok'>✅ ${dataGlobal.length} puntos cargados</span>`;
+    aplicarFiltros();
+  };
+
+  reader.readAsBinaryString(e.target.files[0]);
+});
+
+// ================= EXPORTAR KML PRO =================
+function exportarKML(){
+  if (!markers.length) {
+    alert("No hay puntos visibles");
+    return;
+  }
+
+  let kml = `<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>`;
+
+  Object.entries(coloresKML).forEach(([estado,color]) => {
+    kml += `
+<Style id="${estado}">
+  <IconStyle>
+    <color>${color}</color>
+    <scale>1.1</scale>
+    <Icon>
+      <href>http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png</href>
+    </Icon>
+  </IconStyle>
+</Style>`;
+  });
+
+  markers.forEach(m => {
+    kml += `
+<Placemark>
+  <name>${m.d.estado}</name>
+  <styleUrl>#${m.d.estado}</styleUrl>
+  <Point>
+    <coordinates>${m.d.lon},${m.d.lat},0</coordinates>
+  </Point>
+</Placemark>`;
+  });
+
+  kml += `</Document></kml>`;
+
+  const blob = new Blob([kml], {type:"application/vnd.google-earth.kml+xml"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "viviendas_estilizadas.kml";
+  a.click();
+}
+
+document.querySelectorAll("input[type=checkbox]")
+  .forEach(c => c.addEventListener("change", aplicarFiltros));
+</script>
+
+</body>
+</html>
